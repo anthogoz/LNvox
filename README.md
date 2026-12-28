@@ -15,8 +15,8 @@ LNvox works, but it has not been tested on enough machines yet to be called 1.0.
 | Windows 10 and 11 | VST3 | By hand in Fender Studio Pro on Windows 11, plus automatic validation |
 | | CLAP | Automatic validation only |
 | | Standalone app | Automatic tests only |
-| macOS 11 and later | VST3, AU, CLAP, app | Not built or tested yet |
-| Linux x86_64, Ubuntu 22.04 or later | VST3, LV2, CLAP, app | Not built or tested yet |
+| macOS 11 and later | VST3, AU, CLAP, app | Automatic validation on Apple Silicon only. Not tried on Intel or in a DAW yet |
+| Linux x86_64, Ubuntu 22.04 or later | VST3, LV2, CLAP, app | Automatic validation only. Not tried in a DAW yet |
 
 ## How it works
 
