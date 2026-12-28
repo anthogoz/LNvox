@@ -1,0 +1,44 @@
+name: Feedback
+description: Tell us what works, what does not, or what could be better
+body:
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What is it about?
+      options:
+        - It works on my setup
+        - Something is wrong
+        - Something could be better
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Tell us more
+      description: For a problem, say what you did, what you expected and what happened. This page is public, so only attach a voice you have the right to share.
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System
+      placeholder: Windows 11, macOS 15 on Apple Silicon, Ubuntu 24.04...
+    validations:
+      required: true
+  - type: input
+    id: daw
+    attributes:
+      label: DAW and version
+      placeholder: REAPER 7, Logic Pro 11, standalone app...
+    validations:
+      required: true
+  - type: dropdown
+    id: format
+    attributes:
+      label: Format
+      options: [VST3, AU, CLAP, LV2, Standalone app, I do not know]
+  - type: input
+    id: version
+    attributes:
+      label: LNvox version
+      placeholder: 0.5.0

@@ -1,0 +1,202 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+    paths-ignore: ['**.md', 'docs/**']
+  pull_request:
+    paths-ignore: ['**.md', 'docs/**']
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: Build only one system
+        type: choice
+        options: [all, Windows, macOS, Linux]
+        default: all
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ fromJSON('{"Windows":"windows-2025","macOS":"macos-15","Linux":"ubuntu-22.04"}')[matrix.name] }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        name: ${{ fromJSON((inputs.platform || 'all') == 'all' && '["Windows","macOS","Linux"]' || format('["{0}"]', inputs.platform)) }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      ARTEFACTS: build/LNvox_artefacts/Release
+      # Lets Visual Studio compile several files at once. Ignored elsewhere.
+      CL: -MP
+      # Linux runners have no screen.
+      SCREEN: ${{ matrix.name == 'Linux' && 'xvfb-run -a' || '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Linux packages
+        if: matrix.name == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libfreetype-dev libfontconfig1-dev libx11-dev libxcomposite-dev libxcursor-dev \
+            libxext-dev libxinerama-dev libxrandr-dev libxrender-dev libxi-dev libegl-dev libglu1-mesa-dev mesa-common-dev xvfb lilv-utils
+
+      - name: Configure
+        run: |
+          case "$RUNNER_OS" in
+            Windows) cmake -S . -B build -A x64 ;;
+            macOS) cmake -S . -B build -DCMAKE_BUILD_TYPE=Release '-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64' ;;
+            Linux) cmake -S . -B build -DCMAKE_BUILD_TYPE=Release ;;
+          esac
+
+      - name: Build
+        id: build
+        run: cmake --build build --config Release --parallel 4
+
+      - name: Test
+        run: $SCREEN ctest --test-dir build -C Release -E '^cpu$' --parallel 4 --output-on-failure
+
+      # Shared machines have uneven speed: useful to read, not to block on.
+      - name: CPU load
+        continue-on-error: true
+        run: ctest --test-dir build -C Release -R '^cpu$' --verbose
+
+      # Each check runs even if another one fails: one run then shows every problem.
+      - name: Download validators
+        if: ${{ steps.build.outcome == 'success' && !cancelled() }}
+        run: |
+          case "$RUNNER_OS" in
+            Windows)
+              pluginval=c08e61ce3b96db41636f8ec7e76f4c7e2c13ebdac7fa1b5a1f52b4f32ec715ab
+              clap_name=windows
+              clap=d935c3af0a45c3911ea2e900f4aa5d6709dac82bb485f0c4ce28648ab2cd0c10 ;;
+            macOS)
+              pluginval=3c4c533bda0c5059eea3ddaea752d757ee2025041f0f47e6bcb0e87f6082b29f
+              clap_name=macos-universal
+              clap=bbec8cd7d18274e549d5d8c12ece3cec54be966129388dd2e742b9957f2ba9f1 ;;
+            Linux)
+              pluginval=c01c49d8063965c4c2dea8324468336768f5c9139e0b1caebde14c2400b55352
+              clap_name=ubuntu-22.04
+              clap=49edadcfb407ea0dd946ce418300e853fbd2660fa4b0d00e4f19ff8eef24ad90 ;;
+          esac
+          mkdir validators && cd validators
+          curl -fsSL -o pluginval.zip "https://github.com/Tracktion/pluginval/releases/download/v1.0.4/pluginval_$RUNNER_OS.zip"
+          curl -fsSL -o clap.zip "https://github.com/free-audio/clap-validator/releases/download/0.4.1/clap-validator-0.4.1-127-g152b982-$clap_name.zip"
+          printf '%s  %s\n' "$pluginval" pluginval.zip "$clap" clap.zip > sums
+          if command -v sha256sum > /dev/null; then sha256sum -c sums; else shasum -a 256 -c sums; fi
+          7z x -y pluginval.zip > /dev/null
+          7z x -y clap.zip > /dev/null
+          # The macOS and Linux zips only hold another archive.
+          for inner in clap-validator-*.tar.gz; do if [ -f "$inner" ]; then tar -xzf "$inner"; fi; done
+          chmod -R +x .
+
+      - name: Validate VST3
+        if: ${{ steps.build.outcome == 'success' && !cancelled() }}
+        run: |
+          case "$RUNNER_OS" in
+            Windows) tool=validators/pluginval.exe ;;
+            macOS) tool=validators/pluginval.app/Contents/MacOS/pluginval ;;
+            Linux) tool=validators/pluginval ;;
+          esac
+          $SCREEN "$tool" --strictness-level 10 --validate-in-process --timeout-ms 300000 --validate "$PWD/$ARTEFACTS/VST3/LNvox.vst3"
+
+      - name: Validate CLAP
+        if: ${{ steps.build.outcome == 'success' && !cancelled() }}
+        run: |
+          tool=$(find validators -type f \( -name clap-validator -o -name clap-validator.exe \) | head -1)
+          $SCREEN "$tool" validate "$ARTEFACTS/CLAP/LNvox.clap"
+
+      - name: Validate AU
+        if: ${{ matrix.name == 'macOS' && steps.build.outcome == 'success' && !cancelled() }}
+        run: |
+          mkdir -p ~/Library/Audio/Plug-Ins/Components
+          cp -R "$ARTEFACTS/AU/LNvox.component" ~/Library/Audio/Plug-Ins/Components/
+          killall -9 AudioComponentRegistrar || true
+          # macOS needs a moment to notice a new component.
+          for _ in 1 2 3 4 5 6 7 8 9 10; do
+            if auval -a 2> /dev/null | grep 'Lnv1 Lntu' > /dev/null; then break; fi
+            sleep 2
+          done
+          auval -v aufx Lnv1 Lntu
+
+      - name: Validate LV2
+        if: ${{ matrix.name == 'Linux' && steps.build.outcome == 'success' && !cancelled() }}
+        run: LV2_PATH="$PWD/$ARTEFACTS/LV2" lv2info urn:lnkhey:lnvox
+
+      - name: Package
+        run: |
+          version=$(sed -nE 's/^project\(LNvox VERSION ([0-9.]+).*/\1/p' CMakeLists.txt)
+          mkdir -p dist
+          case "$RUNNER_OS" in
+            Windows) MSYS2_ARG_CONV_EXCL='*' "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" "/DVersion=$version" \
+                       "/DArtefacts=$(cygpath -w "$PWD/$ARTEFACTS")" "/O$(cygpath -w "$PWD/dist")" 'packaging\windows\LNvox.iss' ;;
+            macOS) packaging/macos/package.sh "$ARTEFACTS" "$version" dist ;;
+            Linux) packaging/linux/package.sh "$ARTEFACTS" "$version" dist ;;
+          esac
+
+      - name: Try the installer
+        run: |
+          installed() {
+            for f in "$@"; do if [ ! -e "$f" ]; then echo "Missing: $f"; return 1; fi; done
+            echo "Installed: $# items"
+          }
+          removed() {
+            for f in "$@"; do if [ -e "$f" ]; then echo "Still there: $f"; return 1; fi; done
+            echo "Removed: $# items"
+          }
+          case "$RUNNER_OS" in
+            Windows)
+              set -- "/c/Program Files/Common Files/VST3/LNvox.vst3/Contents/x86_64-win/LNvox.vst3" \
+                "/c/Program Files/Common Files/CLAP/LNvox.clap" "/c/Program Files/LNvox/LNvox.exe"
+              export MSYS2_ARG_CONV_EXCL='*'
+              dist/LNvox-*-Windows.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+              installed "$@"
+              "/c/Program Files/LNvox/unins000.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+              sleep 5
+              removed "$@" ;;
+            macOS)
+              set -- /Library/Audio/Plug-Ins/VST3/LNvox.vst3 /Library/Audio/Plug-Ins/Components/LNvox.component \
+                /Library/Audio/Plug-Ins/CLAP/LNvox.clap /Applications/LNvox.app
+              sudo installer -pkg dist/LNvox-*-macOS.pkg -target /
+              installed "$@"
+              for f in "$@"; do codesign --verify --strict "$f"; lipo -archs "$f/Contents/MacOS/LNvox"; done ;;
+            Linux)
+              set -- ~/.vst3/LNvox.vst3 ~/.lv2/LNvox.lv2 ~/.clap/LNvox.clap ~/.local/bin/LNvox
+              mkdir unpacked && tar -C unpacked -xzf dist/LNvox-*-Linux-x86_64.tar.gz
+              unpacked/*/install.sh
+              installed "$@"
+              unpacked/*/install.sh remove
+              removed "$@" ;;
+          esac
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: LNvox-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  # A version tag prepares a draft. Nothing is public until someone presses Publish on GitHub.
+  draft:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - run: cd dist && sha256sum * > SHA256SUMS.txt && gh release create "$GITHUB_REF_NAME" --draft --prerelease --title "LNvox ${GITHUB_REF_NAME#v}" --notes "Test release. Please report what works and what does not." *
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

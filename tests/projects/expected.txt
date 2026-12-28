@@ -1,0 +1,2 @@
+amount = 37%
+bypass = Off

@@ -1,0 +1,11 @@
+/build*/
+/.deps/
+/.tools/
+/audio-out/
+/test-audio/*
+!/test-audio/README.md
+*.user
+.vs/
+.vscode/
+/dist/
+__pycache__/
